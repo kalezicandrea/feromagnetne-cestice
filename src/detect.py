@@ -142,7 +142,7 @@ def detect_particles(img):
                 else 0
             )
 
-            if contrast < 0:
+            if contrast < 3:
                 continue
 
             fill = min(1, area / (a * b))
@@ -156,12 +156,13 @@ def detect_particles(img):
             )
 
             score = (
-                contrast / 50
-                + (fill + solidity) / 2
-                + 0.10 * np.log(
-                    min(4000, max(100, area)) / 100
+                0.6 * contrast / 50
+                + fill
+                + solidity
+                + 0.3 * np.log(
+                    min(10000, max(100, area)) / 100
                 )
-                + 0.10 * (n == 1)
+                + 0.05 * (n == 1)
             )
 
             if b > a:
@@ -175,42 +176,134 @@ def detect_particles(img):
             ]
 
             candidates.append(
-                (score, x0, y0, part, row, rect)
+                (score, x0, y0, part, row, rect, solidity)
             )
 
     occupied = np.zeros(
         img.shape[:2], np.uint8
     )
 
-    rows = []
-    result = img.copy()
+    return select_candidates(img, candidates)
 
-    for score, x, y, part, row, rect in sorted(
-        candidates,
-        key=lambda item: item[0],
-        reverse=True
-    ):
+def select_candidates(img, candidates):
+
+    occupied = np.zeros(
+        img.shape[:2], dtype=np.int32
+    )
+
+    selected = set()
+
+    scores = np.array([
+        candidate[0] for candidate in candidates
+    ])
+
+    areas = np.array([
+        candidate[4][2] for candidate in candidates
+    ])
+
+    order = np.argsort(-scores, kind='stable')
+
+    def insert(i):
+        _, x, y, part, _, _, _ = candidates[i]
 
         h, w = part.shape
 
         region = occupied[y:y+h, x:x+w]
 
-        if (region * part).sum() > 0.12 * row[2]:
+        region[part > 0] = i + 1
+
+        selected.add(i)
+
+    def remove(i):
+        _, x, y, part, _, _, _ = candidates[i]
+
+        h, w = part.shape
+
+        region = occupied[y:y+h, x:x+w]
+
+        region[region == i + 1] = 0
+
+        selected.remove(i)
+
+    for i in order:
+
+        _, x, y, part, row, _, _ = candidates[i]
+
+        h, w = part.shape
+
+        region = occupied[y:y+h, x:x+w]
+
+        if np.count_nonzero(
+            region[part > 0]
+        ) > 0.25 * row[2]:
             continue
 
-        region[part > 0] = 1
+        insert(i)
+
+    for i in order:
+
+        if i in selected:
+            continue
+
+        _, x, y, part, row, _, _ = candidates[i]
+
+        h, w = part.shape
+
+        region = occupied[y:y+h, x:x+w]
+
+        counts = np.bincount(region[part > 0])
+
+        ids = np.flatnonzero(counts[1:])
+
+        intersections = counts[ids + 1]
+
+        if len(ids) == 0:
+            insert(i)
+            continue
+
+        if np.any(
+            intersections / areas[ids] < 0.5
+        ):
+            continue
+
+        if row[2] > 1.5 * areas[ids].sum():
+            continue
+
+        new_quality = (
+            scores[i] * areas[i] ** 0.75
+        )
+
+        previous_quality = np.sum(
+            scores[ids] * areas[ids] ** 0.75
+        )
+
+        if new_quality <= 1.01 * previous_quality:
+            continue
+
+        for j in ids:
+            remove(j)
+
+        insert(i)
+
+    rows = []
+    result = img.copy()
+
+    for i in sorted(selected):
+
+        _, _, _, _, row, rect, solidity = candidates[i]
+
+        if solidity < 0.65:
+            continue
 
         rows.append(row)
 
         box = cv2.boxPoints(rect).astype(np.int32)
 
         cv2.polylines(
-            result, [box],
-            True, (0, 255, 0), 2
+            result, [box], True, (0, 255, 0), 2
         )
 
     return rows, result
-
 
 def main():
     Path('predictions').mkdir(exist_ok=True)
