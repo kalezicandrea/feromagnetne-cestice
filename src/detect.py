@@ -5,13 +5,11 @@ from pathlib import Path
 
 
 def segment(img):
-    # Izdvajanje crvenog kanala
+
     red = img[:, :, 2]
 
-    # Median filter
     filtered = cv2.medianBlur(red, 5)
 
-    # Automatsko odredjivanje globalnog praga
     t, _ = cv2.threshold(
         filtered, 0, 255,
         cv2.THRESH_BINARY + cv2.THRESH_OTSU
@@ -22,7 +20,20 @@ def segment(img):
         255, cv2.THRESH_BINARY
     )
 
-    # Strukturni elementi
+    green = img[:, :, 1]
+    green_filtered = cv2.medianBlur(green, 5)
+
+    local_mask = cv2.adaptiveThreshold(
+        green_filtered,
+        255,
+        cv2.ADAPTIVE_THRESH_MEAN_C,
+        cv2.THRESH_BINARY,
+        81,
+        8
+    )
+
+    mask = cv2.bitwise_and(mask, local_mask)
+
     se_open = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE, (7, 7)
     )
@@ -31,7 +42,6 @@ def segment(img):
         cv2.MORPH_ELLIPSE, (3, 3)
     )
 
-    # Morfolosko otvaranje i zatvaranje
     mask = cv2.morphologyEx(
         mask, cv2.MORPH_OPEN, se_open
     )
@@ -40,7 +50,6 @@ def segment(img):
         mask, cv2.MORPH_CLOSE, se_close
     )
 
-    # Popunjavanje rupa unutar spoljasnjih kontura
     contours, _ = cv2.findContours(
         mask, cv2.RETR_EXTERNAL,
         cv2.CHAIN_APPROX_SIMPLE
@@ -56,7 +65,7 @@ def segment(img):
 
 
 def detect_particles(img, mask):
-    # Izdvajanje povezanih komponenti
+
     n, labels, stats, centers = \
         cv2.connectedComponentsWithStats(mask)
 
@@ -66,11 +75,9 @@ def detect_particles(img, mask):
     for i in range(1, n):
         x, y, w, h, area = stats[i]
 
-        # Eliminisanje premalih regiona
         if area < 100:
             continue
 
-        # Izdvajanje pojedinacne komponente
         component = (
             labels[y:y+h, x:x+w] == i
         ).astype(np.uint8) * 255
@@ -87,7 +94,6 @@ def detect_particles(img, mask):
             [x, y], dtype=np.int32
         )
 
-        # Rotirani bounding box
         rect = cv2.minAreaRect(contour)
 
         (cx, cy), (a, b), angle = rect
@@ -98,19 +104,16 @@ def detect_particles(img, mask):
         major = max(a, b)
         minor = min(a, b)
 
-        # Ugao duze stranice pravougaonika
         if b > a:
             angle += 90
 
         angle %= 180
 
-        # Podaci za CSV
         rows.append([
             cx, cy, int(area),
             major, minor, angle
         ])
 
-        # Iscrtavanje pravougaonika
         box = cv2.boxPoints(rect).astype(np.int32)
 
         cv2.polylines(
@@ -124,7 +127,6 @@ def main():
     Path('predictions').mkdir(exist_ok=True)
     Path('visualizations').mkdir(exist_ok=True)
 
-    # Obrada svih JPG slika
     for path in sorted(Path('images').glob('*.jpg')):
 
         img = cv2.imread(str(path))
@@ -135,7 +137,6 @@ def main():
         mask = segment(img)
         rows, result = detect_particles(img, mask)
 
-        # Generisanje CSV fajla
         with open(
             Path('predictions') / (path.stem + '.csv'),
             'w', newline='', encoding='utf-8'
@@ -154,7 +155,6 @@ def main():
 
             writer.writerows(rows)
 
-        # Cuvanje slike sa detektovanim cesticama
         cv2.imwrite(
             str(Path('visualizations') /
                 (path.stem + '.png')),
