@@ -115,38 +115,13 @@ def kernel(k):
 
 
 def detect_particles(im):
+
     red = cv2.GaussianBlur(im[:, :, 2], (5, 5), 0)
 
     _, global_mask = cv2.threshold(
         red, 0, 255,
         cv2.THRESH_BINARY | cv2.THRESH_OTSU
     )
-
-    h, w = red.shape
-
-    nh = math.ceil(h / 256)
-    nw = math.ceil(w / 256)
-
-    ty = np.linspace(0, h, nh + 1, dtype=int)
-    tx = np.linspace(0, w, nw + 1, dtype=int)
-
-    threshold_grid = np.empty((nh, nw), dtype=np.float32)
-
-    for j in range(nh):
-        for i in range(nw):
-            tile = red[ty[j]:ty[j + 1], tx[i]:tx[i + 1]]
-
-            threshold_grid[j, i], _ = cv2.threshold(
-                tile, 0, 255,
-                cv2.THRESH_BINARY | cv2.THRESH_OTSU
-            )
-
-    local = (
-        red > cv2.resize(
-            threshold_grid, (w, h),
-            interpolation=cv2.INTER_LINEAR
-        )
-    ).astype(np.uint8) * 255
 
     candidates = []
 
@@ -157,9 +132,10 @@ def detect_particles(im):
     foreground = red[global_mask > 0]
     background = red[global_mask == 0]
 
-    masks = [global_mask, local]
+    masks = [global_mask]
 
     if foreground.size and background.size:
+
         gap = (foreground.mean() - background.mean()) / 2
 
         cracks_removed = global_mask.copy()
@@ -219,8 +195,7 @@ def detect_particles(im):
                     )
 
                     part = np.zeros(
-                        (y1 - y0, x1 - x0),
-                        np.uint8
+                        (y1 - y0, x1 - x0), np.uint8
                     )
 
                     c = c + np.array([x - x0, y - y0])
