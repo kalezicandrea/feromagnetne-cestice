@@ -2,62 +2,75 @@
 
 ## Opis projekta
 
-Projekat predstavlja domaći zadatak za automatsku detekciju feromagnetnih čestica na mikroskopskim slikama korišćenjem programskog jezika Python i biblioteke OpenCV.
+Projekat predstavlja rješenje zadatka automatske detekcije feromagnetnih čestica na mikroskopskim slikama, korišćenjem programskog jezika Python i biblioteke OpenCV.
 
-Cilj je izdvajanje pojedinačnih čestica iz slike, određivanje njihovih geometrijskih karakteristika i generisanje odgovarajućih CSV fajlova.
+Za svaku detektovanu česticu određuju se položaj, površina, dimenzije i orijentacija. Rješenje je zasnovano na klasičnim metodama obrade slike, bez primjene modela mašinskog učenja.
 
 ## Metodologija
 
-Algoritam se zasniva na klasičnim metodama obrade digitalnih slika, bez korišćenja modela mašinskog učenja.
+Postupak detekcije obuhvata:
 
-Primijenjene tehnike su:
+1. Izdvajanje crvenog kanala ulazne slike.
+2. Primjenu Gausovog filtera radi smanjenja šuma.
+3. Binarizaciju slike Otsu metodom.
+4. Izdvajanje tamnih pukotina između čestica Black Hat transformacijom.
+5. Morfološko otvaranje i zatvaranje.
+6. Izdvajanje povezanih komponenti.
+7. Razdvajanje spojenih čestica transformacijom udaljenosti i kontrolisano spajanje regiona na osnovu njihove geometrije.
+8. Određivanje orijentisanih graničnih pravougaonika i uklanjanje preklopljenih detekcija.
 
-- Izdvajanje kanala boje
-- Median filtriranje
-- Globalna i adaptivna binarizacija
-- Morfološko otvaranje i zatvaranje
-- Naglašavanje tamnih granica između čestica
-- Ekstrakcija kontura
-- Konveksno zatvaranje
-- Određivanje rotiranih bounding box-ova
-- Procjena kvaliteta i izbor kandidata
-- Generisanje CSV fajlova
+Isti algoritam primjenjuje se na sve ulazne slike. Referentne anotacije koriste se isključivo za evaluaciju rezultata, a ne kao ulaz algoritma.
 
-## Instalacija biblioteka
+## Instalacija
 
-U terminalu izvršiti naredbu:
+Potrebno je instalirati Python i biblioteke navedene u fajlu `requirements.txt`.
 
-`python -m pip install -r requirements.txt`
+```bash
+pip install -r requirements.txt
+```
 
 ## Pokretanje programa
 
-Iz korijenskog direktorijuma projekta izvršiti:
+Iz glavnog direktorijuma projekta pokrenuti:
 
-`python src/detect.py`
+```bash
+python src/detect.py
+```
 
-Ulazne slike nalaze se u direktorijumu `images`, generisani CSV fajlovi u direktorijumu `predictions`, a slike sa označenim detekcijama u direktorijumu `visualizations`.
+Ulazne slike nalaze se u direktorijumu `images/`.
+
+Program generiše:
+
+- CSV fajlove sa detektovanim česticama u direktorijumu `predictions/`;
+- slike sa prikazanim detekcijama u direktorijumu `visualizations/`.
+
+## Format izlaznih podataka
+
+Svaki CSV fajl sadrži sljedeće kolone:
+
+- `centroid_x`
+- `centroid_y`
+- `area_px`
+- `major_axis_px`
+- `minor_axis_px`
+- `orientation_deg`
 
 ## Evaluacija
 
-Za evaluaciju algoritma korišćena je dostavljena skripta `grade.py`.
+Evaluacija se vrši pomoću dostavljene skripte `grade.py` i referentnih anotacija smještenih lokalno u direktorijumu `gt/`.
 
-Ukoliko su referentne anotacije dostupne u direktorijumu `gt`, evaluacija se pokreće naredbom:
-
-`python grade.py gt predictions`
-
-Referentne anotacije koriste se isključivo za evaluaciju i ne predstavljaju ulaz algoritma za detekciju.
+```bash
+python grade.py gt predictions
+```
 
 ## Rezultati
 
-| Slika | Broj detektovanih čestica | Mean F1 |
-|---|---:|---:|
-| V1 | 859 | 0.7535 |
-| V2 | 1044 | 0.7792 |
-| V3 | 588 | 0.5125 |
-| V4 | 870 | 0.6642 |
-| V5 | 470 | 0.4602 |
-| V6 | 606 | 0.7577 |
-
-**Ukupni mean F1: 0.6546**
-
-Parametri algoritma eksperimentalno su određeni na dostavljenom skupu slika. Najveći izazov predstavljaju slike na kojima se čestice međusobno dodiruju i imaju slabo izražene granice.
+| Slika | Broj detekcija | Referentni broj čestica | Mean F1 |
+|---|---:|---:|---:|
+| V1 | 727 | 737 | 0.6967 |
+| V2 | 973 | 913 | 0.8099 |
+| V3 | 499 | 463 | 0.4601 |
+| V4 | 824 | 858 | 0.7378 |
+| V5 | 466 | 399 | 0.5158 |
+| V6 | 610 | 558 | 0.7742 |
+| **Ukupni Mean F1** | | | **0.6657** |
