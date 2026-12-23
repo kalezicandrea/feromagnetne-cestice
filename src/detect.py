@@ -1,349 +1,214 @@
+import csv
+import math
+from pathlib import Path
+
 import cv2
 import numpy as np
-import csv
-from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MIN_AREA = 100
+
+
+def measure(mask, x=0, y=0):
+    if cv2.countNonZero(mask) < MIN_AREA:
+        return None
+    pts = cv2.findNonZero(mask)
+    (cx, cy), (w, h), a = cv2.minAreaRect(pts)
+    if w < h:
+        w, h = (h, w)
+        a += 90
+    if h <= 0:
+        return None
+    return (cx + x, cy + y, cv2.countNonZero(mask), w, h, a % 180)
+
+
+def split(r):
+    pad = cv2.copyMakeBorder(r, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    d = cv2.distanceTransform(pad, cv2.DIST_L2, 5)[1:-1, 1:-1]
+    d = cv2.GaussianBlur(d, (3, 3), 0)
+    h, w = r.shape
+    idx = np.arange(h * w, dtype=np.int32).reshape(h, w)
+    best = d.copy()
+    parent = idx.copy()
+    for dy, dx in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)]:
+        a = slice(max(0, -dy), min(h, h - dy))
+        b = slice(max(0, -dx), min(w, w - dx))
+        c = slice(max(0, dy), min(h, h + dy))
+        e = slice(max(0, dx), min(w, w + dx))
+        change = d[c, e] > best[a, b]
+        best[a, b][change] = d[c, e][change]
+        parent[a, b][change] = idx[c, e][change]
+    flat = parent.ravel()
+    while True:
+        nxt = flat[flat]
+        if np.array_equal(nxt, flat):
+            break
+        flat = nxt
+    roots, inv = np.unique(flat[r.ravel() > 0], return_inverse=True)
+    ids = np.full(h * w, -1, np.int32)
+    ids[r.ravel() > 0] = inv
+    ids = ids.reshape(h, w)
+    peaks = d.ravel()[roots]
+    n = len(roots)
+    if n < 2:
+        return [r]
+    pairs = []
+    saddles = []
+    for dy, dx in [(1, 0), (0, 1), (1, 1), (1, -1)]:
+        a = slice(max(0, -dy), min(h, h - dy))
+        b = slice(max(0, -dx), min(w, w - dx))
+        c = slice(max(0, dy), min(h, h + dy))
+        e = slice(max(0, dx), min(w, w + dx))
+        u, v = (ids[a, b], ids[c, e])
+        m = (u >= 0) & (v >= 0) & (u != v)
+        if not m.any():
+            continue
+        p, q = (u[m], v[m])
+        pairs.append(np.minimum(p, q).astype(np.int64) * n + np.maximum(p, q))
+        saddles.append(np.minimum(d[a, b][m], d[c, e][m]))
+    if pairs:
+        keys = np.concatenate(pairs)
+        vals = np.concatenate(saddles)
+        order = np.argsort(keys)
+        keys = keys[order]
+        vals = vals[order]
+        starts = np.r_[0, np.flatnonzero(keys[1:] != keys[:-1]) + 1]
+        vals = np.maximum.reduceat(vals, starts)
+        keys = keys[starts]
+        uf = np.arange(n)
+        yy, xx = np.nonzero(r)
+        basin_ids = ids[yy, xx]
+        order = np.argsort(basin_ids)
+        pts = np.column_stack((xx[order], yy[order])).astype(np.int32)
+        stops = np.r_[0, np.cumsum(np.bincount(basin_ids, minlength=n))]
+        hulls = [cv2.convexHull(pts[stops[k]:stops[k + 1]]) for k in range(n)]
+        areas = np.diff(stops).copy()
+
+        def solidity(a, h):
+            return min(1.0, a / max(1.0, cv2.contourArea(h) + cv2.arcLength(h, True) / 2 + 1))
+
+        def find(i):
+            while uf[i] != i:
+                uf[i] = uf[uf[i]]
+                i = uf[i]
+            return i
+        for j in np.argsort(-vals):
+            u, v = (find(keys[j] // n), find(keys[j] % n))
+            if u == v:
+                continue
+            hull = cv2.convexHull(np.concatenate((hulls[u], hulls[v])))
+            join = solidity(areas[u] + areas[v], hull)
+            before = min(solidity(areas[u], hulls[u]), solidity(areas[v], hulls[v]))
+            if vals[j] >= 0.5 * min(peaks[u], peaks[v]) or join >= before:
+                if peaks[u] < peaks[v]:
+                    u, v = (v, u)
+                uf[v] = u
+                hulls[u] = hull
+                areas[u] += areas[v]
+        remap = np.array([find(k) for k in range(n)])
+        ids[r > 0] = remap[ids[r > 0]]
+    return [(ids == j).astype(np.uint8) for j in np.unique(ids[r > 0])]
 
 
 def kernel(k):
-    return cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (k, k)
-    )
+    return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
 
 
-def clean(mask, opening):
-    mask = cv2.morphologyEx(
-        mask, cv2.MORPH_OPEN, kernel(opening)
-    )
-
-    return cv2.morphologyEx(
-        mask, cv2.MORPH_CLOSE, kernel(3)
-    )
-
-
-def segment(img):
-    red = cv2.medianBlur(img[:, :, 2], 5)
-    green = cv2.medianBlur(img[:, :, 1], 5)
-
-    t, _ = cv2.threshold(
-        red, 0, 255,
-        cv2.THRESH_BINARY + cv2.THRESH_OTSU
-    )
-
-    _, global_mask = cv2.threshold(
-        red, int(0.95 * t), 255,
-        cv2.THRESH_BINARY
-    )
-
-    masks = []
-
-    for block, c, opening in [
-        (51, 16, 7),
-        (81, 8, 7),
-        (121, 0, 5),
-        (81, 0, 3),
-        (31, 16, 7),
-        (51, 8, 3)
-    ]:
-        local = cv2.adaptiveThreshold(
-            green, 255,
-            cv2.ADAPTIVE_THRESH_MEAN_C,
-            cv2.THRESH_BINARY, block, c
-        )
-
-        mask = cv2.bitwise_and(global_mask, local)
-        masks.append(clean(mask, opening))
-
-    for k, threshold in [
-        (15, 28), (25, 40), (11, 23)
-    ]:
-        closed = cv2.morphologyEx(
-            red, cv2.MORPH_CLOSE, kernel(k)
-        )
-
-        cracks = cv2.subtract(closed, red)
-
-        local = (
-            cracks < threshold
-        ).astype(np.uint8) * 255
-
-        mask = cv2.bitwise_and(global_mask, local)
-        masks.append(clean(mask, 7))
-
-    masks.append(clean(global_mask, 7))
-
-    return red, green, masks
-
-
-def detect_particles(img):
-    red, green, masks = segment(img)
-
-    gray = (red.astype(np.float32) + green) / 2
-
+def detect_particles(im):
+    red = cv2.GaussianBlur(im[:, :, 2], (5, 5), 0)
+    _, global_mask = cv2.threshold(red, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    h, w = red.shape
+    nh, nw = (math.ceil(h / 256), math.ceil(w / 256))
+    ty = np.linspace(0, h, nh + 1, dtype=int)
+    tx = np.linspace(0, w, nw + 1, dtype=int)
+    threshold_grid = np.empty((nh, nw), dtype=np.float32)
+    for j in range(nh):
+        for i in range(nw):
+            tile = red[ty[j]:ty[j + 1], tx[i]:tx[i + 1]]
+            threshold_grid[j, i], _ = cv2.threshold(
+                tile, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
+            )
+    t = threshold_grid
+    local = (red > cv2.resize(t, (w, h), interpolation=cv2.INTER_LINEAR)).astype(np.uint8) * 255
     candidates = []
-
-    for n, mask in enumerate(masks):
-
-        contours, _ = cv2.findContours(
-            mask,
-            cv2.RETR_EXTERNAL,
-            cv2.CHAIN_APPROX_SIMPLE
-        )
-
-        for contour in contours:
-
-            x, y, w, h = cv2.boundingRect(contour)
-
-            if w * h < 100:
+    for m in (global_mask, local):
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, kernel(7))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kernel(3))
+        n, l, s, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+        for k, (x, y, w, h, a) in enumerate(s[1:], 1):
+            if a < MIN_AREA:
                 continue
-
-            x0 = max(0, x - 6)
-            y0 = max(0, y - 6)
-
-            x1 = min(img.shape[1], x + w + 6)
-            y1 = min(img.shape[0], y + h + 6)
-
-            part = np.zeros(
-                (y1 - y0, x1 - x0),
-                np.uint8
-            )
-
-            cv2.drawContours(
-                part,
-                [contour - [x0, y0]],
-                -1, 1, -1
-            )
-
-            area = int(part.sum())
-
-            if area < 100:
-                continue
-
-            rect = cv2.minAreaRect(contour)
-
-            (cx, cy), (a, b), angle = rect
-
-            if min(a, b) <= 0:
-                continue
-
-            inner = part - cv2.erode(
-                part, kernel(5)
-            )
-
-            outer = cv2.dilate(
-                part, kernel(7)
-            ) - part
-
-            pixels = gray[y0:y1, x0:x1]
-
-            contrast = (
-                pixels[inner > 0].mean()
-                - pixels[outer > 0].mean()
-                if inner.any() and outer.any()
-                else 0
-            )
-
-            if contrast < 3:
-                continue
-
-            fill = min(1, area / (a * b))
-
-            hull_area = cv2.contourArea(
-                cv2.convexHull(contour)
-            )
-
-            solidity = min(
-                1, area / max(1, hull_area)
-            )
-
-            score = (
-                0.6 * contrast / 50
-                + fill
-                + solidity
-                + 0.3 * np.log(
-                    min(10000, max(100, area)) / 100
-                )
-                + 0.05 * (n == 1)
-            )
-
-            if b > a:
-                angle += 90
-
-            row = [
-                cx, cy, area,
-                max(a, b),
-                min(a, b),
-                angle % 180
-            ]
-
-            candidates.append(
-                (score, x0, y0, part, row, rect, solidity)
-            )
-
-    occupied = np.zeros(
-        img.shape[:2], np.uint8
-    )
-
-    return select_candidates(img, candidates)
-
-def select_candidates(img, candidates):
-
-    occupied = np.zeros(
-        img.shape[:2], dtype=np.int32
-    )
-
-    selected = set()
-
-    scores = np.array([
-        candidate[0] for candidate in candidates
-    ])
-
-    areas = np.array([
-        candidate[4][2] for candidate in candidates
-    ])
-
-    order = np.argsort(-scores, kind='stable')
-
-    def insert(i):
-        _, x, y, part, _, _, _ = candidates[i]
-
-        h, w = part.shape
-
-        region = occupied[y:y+h, x:x+w]
-
-        region[part > 0] = i + 1
-
-        selected.add(i)
-
-    def remove(i):
-        _, x, y, part, _, _, _ = candidates[i]
-
-        h, w = part.shape
-
-        region = occupied[y:y+h, x:x+w]
-
-        region[region == i + 1] = 0
-
-        selected.remove(i)
-
-    for i in order:
-
-        _, x, y, part, row, _, _ = candidates[i]
-
-        h, w = part.shape
-
-        region = occupied[y:y+h, x:x+w]
-
-        if np.count_nonzero(
-            region[part > 0]
-        ) > 0.25 * row[2]:
-            continue
-
-        insert(i)
-
-    for i in order:
-
-        if i in selected:
-            continue
-
-        _, x, y, part, row, _, _ = candidates[i]
-
-        h, w = part.shape
-
-        region = occupied[y:y+h, x:x+w]
-
-        counts = np.bincount(region[part > 0])
-
-        ids = np.flatnonzero(counts[1:])
-
-        intersections = counts[ids + 1]
-
-        if len(ids) == 0:
-            insert(i)
-            continue
-
-        if np.any(
-            intersections / areas[ids] < 0.5
-        ):
-            continue
-
-        if row[2] > 1.5 * areas[ids].sum():
-            continue
-
-        new_quality = (
-            scores[i] * areas[i] ** 0.75
-        )
-
-        previous_quality = np.sum(
-            scores[ids] * areas[ids] ** 0.75
-        )
-
-        if new_quality <= 1.01 * previous_quality:
-            continue
-
-        for j in ids:
-            remove(j)
-
-        insert(i)
-
+            r = (l[y:y + h, x:x + w] == k).astype(np.uint8)
+            for p in split(r):
+                if cv2.countNonZero(p) < MIN_AREA:
+                    continue
+                contours, _ = cv2.findContours(p, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for c in contours:
+                    bx, by, bw, bh = cv2.boundingRect(c)
+                    pad = 3
+                    x0 = max(x + bx - pad, 0)
+                    y0 = max(y + by - pad, 0)
+                    x1 = min(x + bx + bw + pad, red.shape[1])
+                    y1 = min(y + by + bh + pad, red.shape[0])
+                    part = np.zeros((y1 - y0, x1 - x0), np.uint8)
+                    c = c + np.array([x - x0, y - y0])
+                    cv2.drawContours(part, [c.astype(np.int32)], -1, 1, -1)
+                    row = measure(part, x0, y0)
+                    if row is None:
+                        continue
+                    area = row[2]
+                    hull = cv2.convexHull(c.astype(np.int32))
+                    solidity = min(1, area / max(1, cv2.contourArea(hull)))
+                    outer = cv2.dilate(part, kernel(7)) - part
+                    inner = part - cv2.erode(part, kernel(5))
+                    pix = red[y0:y1, x0:x1]
+                    contrast = pix[inner > 0].mean() - pix[outer > 0].mean() if inner.any() and outer.any() else 0
+                    if contrast <= 0:
+                        continue
+                    fill = min(1, area / (row[3] * row[4]))
+                    quality = contrast * solidity * fill * math.sqrt(area)
+                    candidates.append((quality, x0, y0, part, row))
+    labels = np.zeros(red.shape, dtype=np.uint8)
     rows = []
-    result = img.copy()
-
-    for i in sorted(selected):
-
-        _, _, _, _, row, rect, solidity = candidates[i]
-
-        if solidity < 0.65:
+    for score, x, y, p, row in sorted(candidates, key=lambda c: -c[0]):
+        h, w = p.shape
+        reg = labels[y:y + h, x:x + w]
+        if np.count_nonzero(reg[p > 0]) > row[2] / 4:
             continue
-
+        reg[p > 0] = 1
         rows.append(row)
+    return rows
 
-        box = cv2.boxPoints(rect).astype(np.int32)
-
-        cv2.polylines(
-            result, [box], True, (0, 255, 0), 2
-        )
-
-    return rows, result
 
 def main():
-    Path('predictions').mkdir(exist_ok=True)
-    Path('visualizations').mkdir(exist_ok=True)
+    predictions = ROOT / "predictions"
+    visualizations = ROOT / "visualizations"
+    predictions.mkdir(exist_ok=True)
+    visualizations.mkdir(exist_ok=True)
 
-    for path in sorted(Path('images').glob('*.jpg')):
-
-        img = cv2.imread(str(path))
-
-        if img is None:
+    for path in sorted((ROOT / "images").glob("*.jpg")):
+        image = cv2.imread(str(path))
+        if image is None:
             raise FileNotFoundError(str(path))
 
-        rows, result = detect_particles(img)
-
-        with open(
-            Path('predictions') / (path.stem + '.csv'),
-            'w', newline='', encoding='utf-8'
-        ) as f:
-
+        rows = detect_particles(image)
+        with open(predictions / (path.stem + ".csv"), "w",
+                  newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-
             writer.writerow([
-                'centroid_x',
-                'centroid_y',
-                'area_px',
-                'major_axis_px',
-                'minor_axis_px',
-                'orientation_deg'
+                "centroid_x", "centroid_y", "area_px",
+                "major_axis_px", "minor_axis_px", "orientation_deg"
             ])
-
             writer.writerows(rows)
 
-        cv2.imwrite(
-            str(Path('visualizations') /
-                (path.stem + '.png')),
-            result
-        )
+        result = image.copy()
+        for cx, cy, area, major, minor, angle in rows:
+            rect = ((cx, cy), (major, minor), angle)
+            box = cv2.boxPoints(rect).astype(np.int32)
+            cv2.polylines(result, [box], True, (0, 255, 0), 2)
+        cv2.imwrite(str(visualizations / (path.stem + ".png")), result)
+        print(path.name, "- broj cestica:", len(rows))
 
-        print(path.name, '- broj cestica:', len(rows))
 
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
